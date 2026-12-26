@@ -18,6 +18,18 @@ UK = ZoneInfo("Europe/London")
 # before it is treated as an error rather than normal re-anchoring noise
 MAX_READING_SHORTFALL = 20
 
+# Set by --verbose or --dry-run
+VERBOSE = False
+
+
+def detail(message):
+    """
+    Prints household data (readings, usage, tariff, Tado IDs) only when asked to.
+    GitHub Actions logs on a public repository can be read by anyone.
+    """
+    if VERBOSE:
+        print(message)
+
 
 def fail(message):
     """
@@ -108,14 +120,14 @@ def get_current_gas_unit_rate(api_key, mprn, payment_method):
         None,
     )
     if not rate:
-        fail(f"No {payment_method} unit rate in force for tariff {tariff_code}")
+        fail(f"No {payment_method} unit rate in force for the current gas tariff")
 
     starts = max(
         datetime.fromisoformat(rate["valid_from"]),
         datetime.fromisoformat(agreement["valid_from"]),
     )
     start_date = starts.astimezone(UK).date()
-    print(
+    detail(
         f"Octopus gas tariff {tariff_code}: {rate['value_inc_vat']:.3f}p/kWh since {start_date}"
     )
     return rate["value_inc_vat"], start_date
@@ -223,7 +235,7 @@ def calculate_meter_reading(
         anchor_at = datetime.combine(
             anchor_date + timedelta(days=1), time(), tzinfo=timezone.utc
         )
-        print(f"Using manual anchor: {anchor_reading} on {anchor_date}")
+        detail(f"Using manual anchor: {anchor_reading} on {anchor_date}")
     else:
         readings = get_register_readings(api_key, mprn, gas_serial_number)
         if not readings:
@@ -231,10 +243,10 @@ def calculate_meter_reading(
                 "Octopus has no register readings for this meter; pass --anchor-reading and --anchor-date"
             )
         anchor_at, anchor_reading = readings[0]
-        print(f"Latest Octopus register reading: {anchor_reading} at {anchor_at}")
+        detail(f"Latest Octopus register reading: {anchor_reading} at {anchor_at}")
 
     data_until = get_latest_interval_end(api_key, mprn, gas_serial_number)
-    print(f"Octopus consumption data available until: {data_until}")
+    detail(f"Octopus consumption data available until: {data_until}")
 
     if data_until <= anchor_at:
         print("No consumption data after the anchor yet; no reading to submit")
@@ -246,7 +258,7 @@ def calculate_meter_reading(
     reading = anchor_reading + usage_since_anchor
     # The reading belongs to the day the last half-hour falls in
     reading_date = (data_until - timedelta(minutes=1)).date()
-    print(
+    detail(
         f"Anchor {anchor_reading} + usage since {usage_since_anchor:.2f}"
         f" = {reading:.2f} on {reading_date}"
     )
@@ -277,15 +289,10 @@ async def browser_login(url, username, password):
 
         await page.click('button.c-btn--primary:has-text("Sign in")')
 
-        # Optionally take a screenshot
-        await page.screenshot(path="screenshot.png")
-
         await page.wait_for_selector(
             ".text-center.message-screen.b-bubble-screen__spaced", timeout=10000
         )
 
-        # Take a screenshot (optional)
-        await page.screenshot(path="after-message.png")
         await browser.close()
 
 
@@ -310,8 +317,31 @@ def set_tado_tariff(tado, pence, start, end=None):
         is_period=end is not None,
     )
     if not isinstance(result, dict) or "id" not in result:
-        fail(f"Tado rejected the tariff: {result}")
+        detail(f"Tado response: {result}")
+        raise RuntimeError("Tado rejected the tariff (use --verbose for its response)")
     return result
+
+
+def close_tado_tariff(tado, tariff, end):
+    """
+    Ends an open tariff on the given date. Tado has no update endpoint, so the
+    tariff is deleted and re-added with an end date. If that fails, the original
+    open tariff is put back so its history is not lost.
+    """
+    pence = tariff["tariffInCents"]
+    start = date.fromisoformat(tariff["startDate"])
+    try:
+        tado_delete(tado, f"tariffs/{tariff['id']}")
+        set_tado_tariff(tado, pence, start, end)
+    except Exception as error:
+        print(f"Could not close the old tariff ({type(error).__name__}); checking Tado")
+        # The delete may have failed, or the re-add worked but its response was
+        # lost, so only restore if nothing starts on that date any more
+        current = tado.get_eiq_tariffs()["tariffs"]
+        if not any(t["startDate"] == tariff["startDate"] for t in current):
+            set_tado_tariff(tado, pence, start)
+            print("Restored the old tariff")
+        raise
 
 
 def sync_tariff_to_tado(tado, pence, start_date):
@@ -324,30 +354,25 @@ def sync_tariff_to_tado(tado, pence, start_date):
     latest = max(tariffs, key=lambda t: t["startDate"], default=None)
 
     if latest and round(latest["tariffInCents"], 3) == round(pence, 3):
-        print(f"Tariff in Tado is current: {latest['tariffInCents']}p/kWh")
+        print("Tariff in Tado is current")
         return
 
     if latest and latest["startDate"] >= start_date.isoformat():
+        detail(
+            f"Tado has {latest['tariffInCents']}p from {latest['startDate']};"
+            f" Octopus has {pence:.3f}p from {start_date}"
+        )
         fail(
-            f"Tado's latest tariff ({latest['tariffInCents']}p from {latest['startDate']}) conflicts"
-            f" with Octopus's {pence:.3f}p from {start_date}; correct it in the Tado app"
+            "Tado's latest tariff conflicts with Octopus's; correct it in the Tado app"
         )
 
     if latest and "endDate" not in latest:
-        # Tado has no update endpoint, so replace the open tariff with a closed one
-        tado_delete(tado, f"tariffs/{latest['id']}")
-        set_tado_tariff(
-            tado,
-            latest["tariffInCents"],
-            date.fromisoformat(latest["startDate"]),
-            start_date - timedelta(days=1),
-        )
-        print(
-            f"Closed tariff {latest['tariffInCents']}p/kWh from {latest['startDate']} on {start_date - timedelta(days=1)}"
-        )
+        close_tado_tariff(tado, latest, start_date - timedelta(days=1))
+        print("Closed the old tariff in Tado")
 
     set_tado_tariff(tado, pence, start_date)
-    print(f"Added tariff {round(pence, 3)}p/kWh from {start_date}")
+    print("Added the new tariff to Tado")
+    detail(f"New tariff: {round(pence, 3)}p/kWh from {start_date}")
 
 
 def tado_login(username, password):
@@ -399,11 +424,11 @@ def send_reading_to_tado(tado, reading_date, reading):
     # Tado only accepts whole numbers. Round down so we never get ahead of the
     # real meter, which would block the next genuine reading.
     new_reading = int(reading)
-    print(f"New reading to submit: {new_reading} on {reading_date}")
+    detail(f"New reading to submit: {new_reading} on {reading_date}")
 
     latest = get_latest_tado_reading(tado)
     if latest:
-        print(
+        detail(
             f"Current latest reading in Tado: {latest.get('reading')} on {latest.get('date')}"
         )
         if latest.get("date", "") >= reading_date.isoformat():
@@ -413,16 +438,17 @@ def send_reading_to_tado(tado, reading_date, reading):
             return
         shortfall = latest.get("reading", 0) - new_reading
         if shortfall > MAX_READING_SHORTFALL:
+            detail(f"New reading is {shortfall} below Tado's latest")
             fail(
-                f"New reading ({new_reading}) is far below Tado's latest ({latest.get('reading')})."
+                "New reading is far below Tado's latest."
                 " Check the readings in Tado against the physical meter."
             )
         if shortfall > 0:
             # Half-hourly totals and Octopus's monthly register readings differ
             # slightly, so a re-anchor can land just below the last submission
             print(
-                f"Skipping submission: new reading ({new_reading}) is slightly below Tado's latest"
-                f" ({latest.get('reading')}); waiting for usage to catch up"
+                "Skipping submission: new reading is slightly below Tado's latest;"
+                " waiting for usage to catch up"
             )
             return
         if new_reading == latest.get("reading", 0):
@@ -434,9 +460,10 @@ def send_reading_to_tado(tado, reading_date, reading):
     result = tado.set_eiq_meter_readings(
         date=reading_date.isoformat(), reading=new_reading
     )
-    print(f"Tado response: {result}")
+    detail(f"Tado response: {result}")
     if isinstance(result, dict) and ("errors" in result or "error" in result):
-        fail("Tado rejected the reading")
+        fail("Tado rejected the reading (use --verbose for its response)")
+    print("Reading submitted to Tado")
 
 
 def parse_args():
@@ -489,6 +516,11 @@ def parse_args():
         action="store_true",
         help="Calculate the reading and tariff but do not log in to or submit to Tado",
     )
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help="Print readings, usage and tariff details (avoid in public CI logs)",
+    )
 
     args = parser.parse_args()
     if (args.anchor_reading is None) != (args.anchor_date is None):
@@ -498,6 +530,7 @@ def parse_args():
 
 if __name__ == "__main__":
     args = parse_args()
+    VERBOSE = args.verbose or args.dry_run
 
     reading_date, reading = calculate_meter_reading(
         args.octopus_api_key,
