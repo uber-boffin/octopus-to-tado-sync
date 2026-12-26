@@ -10,7 +10,7 @@ from playwright.async_api import async_playwright
 from PyTado.http import Action, Endpoint, TadoRequest
 from PyTado.interface import Tado
 
-OCTOPUS_API = "https://api.octopus.energy/v1"
+OCTOPUS_API = "https://api.oegb-kraken.energy/v1"
 OCTOPUS_GRAPHQL = f"{OCTOPUS_API}/graphql/"
 UK = ZoneInfo("Europe/London")
 
