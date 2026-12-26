@@ -12,6 +12,7 @@ jobs:
     permissions:
       contents: read
       actions: write  # for the keep-alive step
+      issues: write  # for the failure alert
     steps:
     - name: Checkout code
       uses: actions/checkout@v6
@@ -46,3 +47,29 @@ jobs:
       env:
         GH_TOKEN: ${{ github.token }}
       run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/schedule_sync.yml/enable"
+
+    # One open issue per outage: opened on the first failure, commented on while
+    # it lasts, closed when the sync recovers. Logs and issues here are public,
+    # so this only links to the run.
+    - name: Report failure or recovery
+      if: success() || failure()
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+        OWNER: ${{ github.repository_owner }}
+        STATUS: ${{ job.status }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        ALERT_TITLE: Tado sync is failing
+      run: |
+        issue=$(gh api "repos/$GH_REPO/issues?state=open&creator=github-actions%5Bbot%5D&per_page=100" \
+          --jq '[.[] | select(.title == env.ALERT_TITLE) | .number][0] // empty')
+        if [ "$STATUS" = "success" ]; then
+          if [ -n "$issue" ]; then
+            gh issue close "$issue" --comment "The sync is working again: $RUN_URL"
+          fi
+        elif [ -n "$issue" ]; then
+          gh issue comment "$issue" --body "Still failing: $RUN_URL"
+        else
+          gh issue create --title "$ALERT_TITLE" --assignee "$OWNER" \
+            --body "The Tado sync failed, so readings are not reaching Tado. See the log: $RUN_URL"
+        fi
